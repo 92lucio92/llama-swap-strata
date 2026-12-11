@@ -26,6 +26,7 @@ strata-wrapper -url http://strata:8080 [flags]
 | `-preload` | `false` | `POST /load` at startup instead of relying on Strata's lazy load |
 | `-load-timeout` | `600s` | give up waiting for the model to load after this long (exit 1) |
 | `-health-interval` | `5s` | how often to `GET /health` |
+| `-health-timeout` | `10s` | give up on a single `GET /health` after this long; it counts as a failure |
 | `-health-fails` | `3` | exit (code 1) after this many consecutive health check failures |
 | `-unload-wait` | `300s` | seconds passed to `POST /unload?wait=` |
 
@@ -43,19 +44,36 @@ go build -o strata-wrapper ./cmd/strata-wrapper
 - With `-preload`: `POST /load`.
   - 200 → continue.
   - 503 with `Retry-After` → sleep that long and retry (Strata is busy or
-    starting). Connection errors → retry every 2 s. Gives up after
-    `-load-timeout` with exit code 1.
+    starting). Connection errors → retry every 2 s. Every retry pauses at
+    least 500 ms, even when `Retry-After: 0` says otherwise, so a fast-failing
+    server cannot spin the loop. Gives up after `-load-timeout` with exit
+    code 1. Each individual attempt is capped at 60 s.
   - Any other status → exit 1, logging the status and body.
 - Without `-preload`: nothing happens; Strata loads the model lazily on the
   first chat request.
 
+Signals (`SIGTERM`/`SIGINT`) are caught before the load starts: a signal
+arriving while `-preload` is still retrying cancels the load and then unloads
+the model like a normal stop (exit 0), never leaving the process dead with the
+model still loaded.
+
 ### While running
 
-`GET /health` every `-health-interval`. After `-health-fails` consecutive
-failures (connection error or non-200) the wrapper exits with code 1: llama-swap
-then sees the backend is gone. A health response reporting `"loaded": false` is
-normal (lazy load, or the model was unloaded by Strata's own idle timer) and the
-wrapper keeps running.
+`GET /health` every `-health-interval`; each request is abandoned after
+`-health-timeout` and counts as a failure. After `-health-fails` consecutive
+failures (timeout, connection error or non-200) the wrapper exits with code 1:
+llama-swap then sees the backend is gone. Detection time is
+`-health-fails` × `-health-interval` (plus up to one `-health-timeout`).
+
+A health response reporting `"loaded": false` is normal (lazy load, or the
+model was unloaded by Strata's own idle timer) and the wrapper keeps running.
+A slow-but-successful response — e.g. while Strata is in a long prefill — is
+also not a failure, as long as it answers within `-health-timeout`.
+
+**Set `-health-timeout` larger than the worst `/health` latency under load.**
+Strata can answer `/health` slowly during a long prefill; measure the worst
+latency live on your workload and pick `-health-timeout` above it, or healthy
+servers will be declared gone.
 
 ### On SIGTERM / SIGINT
 
@@ -70,8 +88,10 @@ wrapper keeps running.
 - Any other error or status → log and retry every 2 s.
 
 The wrapper never exits 0 while Strata still reports the model loaded, except
-in the "not reachable" case. The HTTP client timeout for the unload call is
-`-unload-wait + 30s`, so it always outlasts the server-side wait.
+in the "not reachable" case. Only the unload call uses the long HTTP client
+timeout (`-unload-wait + 30s`), so it always outlasts the server-side wait;
+`/load` and `/health` use their own short per-request timeouts (60 s and
+`-health-timeout` respectively).
 
 ## llama-swap configuration
 

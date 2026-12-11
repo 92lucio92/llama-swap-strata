@@ -44,8 +44,15 @@ its unload call. No `cmdStop` is needed; the wrapper handles SIGTERM itself.
 | `-preload` | `false` | `POST /load` at startup instead of lazy load |
 | `-load-timeout` | `600s` | give up waiting for the load (exit 1) |
 | `-health-interval` | `5s` | how often to `GET /health` |
+| `-health-timeout` | `10s` | abandon a single `GET /health` after this long; counts as a failure |
 | `-health-fails` | `3` | exit after this many consecutive failures |
 | `-unload-wait` | `300s` | seconds passed to `POST /unload?wait=` |
+
+Detection time for a dead server is `-health-fails` × `-health-interval` (plus
+up to one `-health-timeout`). `-health-timeout` must be larger than the worst
+`/health` latency under load — Strata can answer slowly during a long prefill,
+so measure the worst latency live and keep the timeout above it; a slow-but-
+successful answer within the timeout is not a failure.
 
 ## What goes wrong
 
@@ -60,3 +67,9 @@ its unload call. No `cmdStop` is needed; the wrapper handles SIGTERM itself.
 - **Swap-in times out on a preloaded model.** With `-preload`, the wrapper
   blocks until the load finishes; raise `-load-timeout` and
   `healthCheckTimeout` for slow first loads.
+- **Healthy servers exit with code 1 during prefill.** `/health` answered
+  slower than `-health-timeout` (e.g. during a long prefill) and counted as a
+  failure. Raise `-health-timeout` above the worst measured `/health` latency.
+- **SIGTERM during `-preload` is safe.** Signals are registered before the
+  load starts, so stopping mid-load cancels it and still unloads the model
+  (exit 0).
