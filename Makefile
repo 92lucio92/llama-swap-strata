@@ -55,14 +55,12 @@ test:
 
 # for CI - full test (takes longer)
 test-all:
-	go test -race -count=1 . ./internal/... ./docs/... ./docbot/...
+	go test -race -count=1 . ./internal/... ./docs/... ./docbot/... ./cmd/strata-wrapper
 
-# Test suites for the cmd utilities (kubeswap, vllm-wrapper). Kept
-# separate from test-all: those packages are unix-only (vllm-wrapper
-# signals the serve proxy with syscall.Kill), so they must not be part
-# of the target the Windows CI runs.
+# Test suites for the cmd utilities on Unix. The wrapper tests send
+# real signals to subprocesses.
 test-cmd:
-	go test -race -count=1 ./cmd/kubeswap ./cmd/vllm-wrapper
+	go test -race -count=1 ./cmd/kubeswap ./cmd/vllm-wrapper ./cmd/strata-wrapper
 
 # Windows CI only. Runs the packages that carry Windows-specific code
 # (internal/config load, internal/hw detection, internal/perf PDH and

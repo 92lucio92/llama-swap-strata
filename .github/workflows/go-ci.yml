@@ -5,12 +5,13 @@ on:
     branches: ["main"]
     # only run when backend source changes
     # cmd/ is excluded because it contains utilities without tests;
-    # cmd/kubeswap is re-included: it has test suites (make test-cmd)
-    # and the Helm chart (make test-chart)
+    # kubeswap and strata-wrapper are included for make test-cmd.
+    # kubeswap also has a Helm chart (make test-chart).
     paths:
       - "**/*.go"
       - "!cmd/**"
       - "cmd/kubeswap/**"
+      - "cmd/strata-wrapper/**"
       - "go.mod"
       - "go.sum"
       # docs/docs-agent-prompt.md is copied into docs/ by go generate;
@@ -27,6 +28,7 @@ on:
       - "**/*.go"
       - "!cmd/**"
       - "cmd/kubeswap/**"
+      - "cmd/strata-wrapper/**"
       - "go.mod"
       - "go.sum"
       # docs/docs-agent-prompt.md is copied into docs/ by go generate;
