@@ -9,9 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -21,17 +19,14 @@ import (
 func newTestWrapper(ts *httptest.Server, buf *bytes.Buffer) *wrapper {
 	return &wrapper{
 		baseURL:            ts.URL,
-		client:             ts.Client(),
+		healthClient:       controlClient(time.Second),
+		unloadClient:       controlClient(330 * time.Second),
 		log:                log.New(buf, "strata-wrapper: ", 0),
-		loadTimeout:        600 * time.Second,
-		loadRequestTimeout: 60 * time.Second,
 		healthInterval:     5 * time.Millisecond,
-		healthTimeout:      1 * time.Second,
 		healthFails:        3,
 		unloadWait:         300 * time.Second,
 		retryInterval:      5 * time.Millisecond,
 		stuckRetryInterval: 5 * time.Millisecond,
-		minRetryPause:      5 * time.Millisecond,
 	}
 }
 
@@ -50,144 +45,6 @@ func checkRequest(t *testing.T, r *http.Request, method, path string) {
 	}
 	if o := r.Header.Get("Origin"); o != "" {
 		t.Errorf("Origin header sent: %q", o)
-	}
-}
-
-func TestLoad_OK(t *testing.T) {
-	var calls int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checkRequest(t, r, http.MethodPost, "/load")
-		atomic.AddInt32(&calls, 1)
-		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"status":"loaded"}`)
-	}))
-	defer ts.Close()
-
-	buf := &bytes.Buffer{}
-	w := newTestWrapper(ts, buf)
-	if err := w.load(context.Background()); err != nil {
-		t.Fatalf("load failed: %v", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Errorf("expected 1 /load call, got %d", got)
-	}
-	if !strings.Contains(buf.String(), "model loaded") {
-		t.Errorf("expected 'model loaded' in log, got %q", buf.String())
-	}
-}
-
-func TestLoad_RetryAfterThenOK(t *testing.T) {
-	var calls int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checkRequest(t, r, http.MethodPost, "/load")
-		if atomic.AddInt32(&calls, 1) == 1 {
-			w.Header().Set("Retry-After", "0")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			io.WriteString(w, `{"status":"busy"}`)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"status":"loaded"}`)
-	}))
-	defer ts.Close()
-
-	buf := &bytes.Buffer{}
-	w := newTestWrapper(ts, buf)
-	start := time.Now()
-	if err := w.load(context.Background()); err != nil {
-		t.Fatalf("load failed: %v", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != 2 {
-		t.Errorf("expected 2 /load calls, got %d", got)
-	}
-	if !strings.Contains(buf.String(), "Strata busy") {
-		t.Errorf("expected 'Strata busy' in log, got %q", buf.String())
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Errorf("load took too long: %s", time.Since(start))
-	}
-}
-
-func TestLoad_Timeout(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Retry-After", "3600")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		io.WriteString(w, `{"status":"starting"}`)
-	}))
-	defer ts.Close()
-
-	w := newTestWrapper(ts, &bytes.Buffer{})
-	w.loadTimeout = 50 * time.Millisecond
-	start := time.Now()
-	err := w.load(context.Background())
-	if err == nil {
-		t.Fatal("expected a timeout error")
-	}
-	if !strings.Contains(err.Error(), "did not load the model within") {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("load should give up quickly, took %s", elapsed)
-	}
-}
-
-func TestLoad_BadStatus(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		io.WriteString(w, `{"status":"engine died"}`)
-	}))
-	defer ts.Close()
-
-	w := newTestWrapper(ts, &bytes.Buffer{})
-	err := w.load(context.Background())
-	if err == nil {
-		t.Fatal("expected an error for a non-200, non-retryable status")
-	}
-	if !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "engine died") {
-		t.Errorf("error should carry status and body, got: %v", err)
-	}
-}
-
-func TestStartup_WithoutPreload_NoLoadCall(t *testing.T) {
-	var calls int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&calls, 1)
-		t.Errorf("unexpected request without -preload: %s %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer ts.Close()
-
-	w := newTestWrapper(ts, &bytes.Buffer{})
-	w.preload = false
-	if err := w.startup(context.Background()); err != nil {
-		t.Fatalf("startup failed: %v", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != 0 {
-		t.Errorf("expected no requests without -preload, got %d", got)
-	}
-}
-
-func TestStartup_WithPreload_Loads(t *testing.T) {
-	var calls int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/load" {
-			atomic.AddInt32(&calls, 1)
-			w.WriteHeader(http.StatusOK)
-			io.WriteString(w, `{"status":"loaded"}`)
-			return
-		}
-		t.Errorf("unexpected path: %s", r.URL.Path)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer ts.Close()
-
-	w := newTestWrapper(ts, &bytes.Buffer{})
-	w.preload = true
-	if err := w.startup(context.Background()); err != nil {
-		t.Fatalf("startup failed: %v", err)
-	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Errorf("expected 1 /load call, got %d", got)
 	}
 }
 
@@ -288,7 +145,7 @@ func TestUnload_ServerClosed(t *testing.T) {
 	// A long retry interval proves unload returns without retrying.
 	w := &wrapper{
 		baseURL:            url,
-		client:             &http.Client{},
+		unloadClient:       controlClient(time.Second),
 		log:                log.New(buf, "strata-wrapper: ", 0),
 		healthInterval:     5 * time.Millisecond,
 		healthFails:        3,
@@ -363,112 +220,83 @@ func TestWatchHealth_LoadedFalseKeepsRunning(t *testing.T) {
 }
 
 func TestWatchHealth_SuccessResetsFailures(t *testing.T) {
-	var calls int32
+	statuses := []int{500, 500, 200, 500, 500, 200}
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := atomic.AddInt32(&calls, 1)
-		if n == 2 {
-			w.WriteHeader(http.StatusInternalServerError)
+		n := int(calls.Add(1))
+		if n > len(statuses) {
+			cancel()
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"status":"ok","loaded":true}`)
+		w.WriteHeader(statuses[n-1])
+		io.WriteString(w, `{"status":"ok","loaded":false}`)
 	}))
 	defer ts.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
-	}()
-
 	w := newTestWrapper(ts, &bytes.Buffer{})
+	// Cancel after the sixth probe is processed, when its next wait begins.
+	w.healthClient.Transport = cancelAfterRead{cancel: func() {
+		if calls.Load() == int32(len(statuses)) {
+			cancel()
+		}
+	}}
 	if err := w.watchHealth(ctx); err != nil {
-		t.Fatalf("a single failure among successes must not end the watch, got %v", err)
+		t.Fatalf("health watch exited: %v", err)
+	}
+	if got := calls.Load(); got != 6 {
+		t.Errorf("health probes = %d, want 6", got)
 	}
 }
 
-func TestRequests_Content_type_and_no_origin(t *testing.T) {
+type cancelAfterRead struct{ cancel func() }
+
+func (c cancelAfterRead) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err == nil {
+		resp.Body = closeHook{ReadCloser: resp.Body, hook: c.cancel}
+	}
+	return resp, err
+}
+
+type closeHook struct {
+	io.ReadCloser
+	hook func()
+}
+
+func (c closeHook) Close() error {
+	err := c.ReadCloser.Close()
+	c.hook()
+	return err
+}
+
+func TestRequests_ContentTypeAndNoOrigin(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/load":
-			checkRequest(t, r, http.MethodPost, "/load")
-			w.WriteHeader(http.StatusOK)
 		case "/unload":
 			checkRequest(t, r, http.MethodPost, "/unload")
-			w.WriteHeader(http.StatusOK)
-		default:
-			if o := r.Header.Get("Origin"); o != "" {
-				t.Errorf("Origin header sent on %s: %q", r.URL.Path, o)
+			io.WriteString(w, `{"status":"unloaded"}`)
+		case "/health":
+			if r.Method != http.MethodGet || r.Header.Get("Origin") != "" {
+				t.Errorf("unexpected health request: %s %v", r.Method, r.Header)
 			}
-			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, `{"status":"ok","loaded":false}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer ts.Close()
 
 	w := newTestWrapper(ts, &bytes.Buffer{})
-	if err := w.load(context.Background()); err != nil {
-		t.Fatalf("load failed: %v", err)
-	}
-	if err := w.unload(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := w.unload(ctx); err != nil {
 		t.Fatalf("unload failed: %v", err)
 	}
-	if err := w.watchHealth(testCtx(t)); err != nil {
-		t.Fatalf("watchHealth failed: %v", err)
-	}
-}
-
-func testCtx(t *testing.T) context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
-	return ctx
-}
-
-// A signal during -preload must cancel the retrying load and then unload the
-// model, exiting 0 — not die on the default signal action with the model left
-// loaded.
-func TestRun_SignalDuringPreload_UnloadsAndExitsZero(t *testing.T) {
-	var loadCalls, unloadCalls int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/load":
-			atomic.AddInt32(&loadCalls, 1)
-			w.Header().Set("Retry-After", "0")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			io.WriteString(w, `{"status":"busy"}`)
-		case "/unload":
-			checkRequest(t, r, http.MethodPost, "/unload")
-			atomic.AddInt32(&unloadCalls, 1)
-			w.WriteHeader(http.StatusOK)
-			io.WriteString(w, `{"status":"unloaded"}`)
-		default:
-			t.Errorf("unexpected path: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
-	defer ts.Close()
-
-	buf := &bytes.Buffer{}
-	w := newTestWrapper(ts, buf)
-	w.preload = true
-	w.minRetryPause = time.Millisecond
-
-	sigs := make(chan os.Signal, 1)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		sigs <- syscall.SIGTERM
-	}()
-
-	if code := w.run(context.Background(), sigs); code != 0 {
-		t.Errorf("run exit code = %d, want 0", code)
-	}
-	if got := atomic.LoadInt32(&loadCalls); got < 1 {
-		t.Errorf("expected at least 1 /load attempt before the signal, got %d", got)
-	}
-	if got := atomic.LoadInt32(&unloadCalls); got != 1 {
-		t.Errorf("expected 1 /unload call after the signal, got %d", got)
+	if err := w.probeHealth(ctx); err != nil {
+		t.Fatalf("probeHealth failed: %v", err)
 	}
 }
 
@@ -504,7 +332,7 @@ func TestWatchHealth_SlowHandlerFailsAfterHealthTimeout(t *testing.T) {
 
 	buf := &bytes.Buffer{}
 	w := newTestWrapper(ts, buf)
-	w.healthTimeout = 50 * time.Millisecond
+	w.healthClient.Timeout = 50 * time.Millisecond
 	w.healthFails = 2
 	start := time.Now()
 	err := w.watchHealth(context.Background())
@@ -539,48 +367,9 @@ func TestWatchHealth_SlowSuccessWithinTimeoutIsNotAFailure(t *testing.T) {
 	}()
 
 	w := newTestWrapper(ts, &bytes.Buffer{})
-	w.healthTimeout = 1 * time.Second
+	w.healthClient.Timeout = 1 * time.Second
 	w.healthInterval = 10 * time.Millisecond
 	if err := w.watchHealth(ctx); err != nil {
 		t.Fatalf("a slow-but-successful /health within the timeout must not count as a failure, got %v", err)
-	}
-}
-
-// Retry-After: 0 (and connection errors near the deadline) must not spin the
-// load loop: every pause is at least minRetryPause.
-func TestLoad_MinRetryPause(t *testing.T) {
-	var mu sync.Mutex
-	var arrivals []time.Time
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checkRequest(t, r, http.MethodPost, "/load")
-		mu.Lock()
-		arrivals = append(arrivals, time.Now())
-		n := len(arrivals)
-		mu.Unlock()
-		if n < 4 {
-			w.Header().Set("Retry-After", "0")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			io.WriteString(w, `{"status":"busy"}`)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"status":"loaded"}`)
-	}))
-	defer ts.Close()
-
-	w := newTestWrapper(ts, &bytes.Buffer{})
-	w.minRetryPause = 60 * time.Millisecond
-	if err := w.load(context.Background()); err != nil {
-		t.Fatalf("load failed: %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(arrivals) != 4 {
-		t.Fatalf("expected 4 /load attempts (3 x 503 then 200), got %d", len(arrivals))
-	}
-	for i := 1; i < len(arrivals); i++ {
-		if gap := arrivals[i].Sub(arrivals[i-1]); gap < w.minRetryPause {
-			t.Errorf("attempt %d followed attempt %d after %s, want at least %s", i+1, i, gap, w.minRetryPause)
-		}
 	}
 }
